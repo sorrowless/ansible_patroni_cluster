@@ -1,6 +1,7 @@
 ---
 #Common
 postgres_user_uid: 70
+cluster_manage_docker_network: false # For creating {{ cluster_docker_network_name }} automatically set "true".
 cluster_docker_network_name: default_patroni_cluster
 cluster_database_dir: /var/lib/postgres/
 cluster_timezone: UTC
@@ -11,7 +12,11 @@ cluster_peer1_ip: 192.168.1.2
 cluster_peer2_ip: 192.168.1.3
 
 #consul
-consul_host: localhost
+consul_host: "{{ inventory_hostname }}"
+consul_compose_project_name: patroni_consul
+# Каталог на хосте для хранения данных Raft и KV-ключей Consul (/consul/data).
+# Защищает динамический конфиг кластера (DCS) от потери при пересоздании/обновлении контейнера Consul.
+consul_data_dir: /var/lib/consul/
 consul_docker_command: "agent -server -advertise {{ cluster_host_ip }} -bootstrap-expect 3 -client 0.0.0.0  -retry-join {{ cluster_peer1_ip }} -retry-join {{ cluster_peer2_ip }}"
 consul_docker_labels:
   - postgres
@@ -43,7 +48,6 @@ patroni_config_dir: /etc/patroni
 patroni_image: ageres210784/patroni
 patroni_image_version: "18.0"
 patroni_shm_size: 1g
-patroni_admin_password: secret
 patroni_tags: |
   tags:
       nofailover: false
@@ -77,6 +81,30 @@ patroni_cluster_defaults:
   postgres_connect_port: "{{ postgres_connect_port }}"    # need to change
   dsc_config: "{{ dsc_config }}"
   tags: "{{ patroni_tags }}"
+  walg:
+    s3_prefix: "{{ walg_s3_prefix }}"
+    file_prefix: "{{ walg_file_prefix }}"
+    restore_only: "{{ walg_restore_only }}"
+    force: "{{ walg_force }}"
+    aws_access_key_id: "{{ walg_aws_access_key_id }}"
+    aws_secret_access_key: "{{ walg_aws_secret_access_key }}"
+    aws_endpoint: "{{ walg_aws_endpoint }}"
+    aws_region: "{{ walg_aws_region }}"
+    aws_s3_force_path_style: "{{ walg_aws_s3_force_path_style }}"
+    compression_method: "{{ walg_compression_method }}"
+    delta_max_steps: "{{ walg_delta_max_steps }}"
+    archive_timeout: "{{ walg_archive_timeout }}"
+    restore_name: "{{ walg_restore_name }}"
+    recovery_target_action: "{{ walg_recovery_target_action }}"
+    recovery_target_time: "{{ walg_recovery_target_time }}"
+    recovery_target_timeline: "{{ walg_recovery_target_timeline }}"
+    apprise_target: "{{ walg_apprise_target }}"
+    backup_cron_enabled: "{{ walg_backup_cron_enabled }}"
+    backup_cron_schedule: "{{ walg_backup_cron_schedule }}"
+    delete_cron_enabled: "{{ walg_delete_cron_enabled }}"
+    delete_cron_schedule: "{{ walg_delete_cron_schedule }}"
+    retention_days: "{{ walg_retention_days }}"
+    backup_log_dir: "{{ walg_backup_log_dir }}"
 
 patroni_clusters:
   - cluster_name: "{{ cluster_name }}"
@@ -93,6 +121,7 @@ postgres_superuser_password: secret
 postgres_config_dir: "{{ postgres_data_dir }}"
 postgres_data_dir: /patroni_db/postgresql/data
 postgresql_pg_hba:
+  - local all all md5
   - host replication replicator 127.0.0.1/32 md5
   - host replication replicator {{ cluster_host_ip }}/32 md5
   - host replication replicator {{ cluster_peer1_ip }}/32 md5
@@ -113,3 +142,35 @@ dsc_postgres_parametrs:
   max_connections: 550
   max_locks_per_transaction: 512
   max_worker_processes: 27
+
+# wal-g
+walg_s3_prefix: ""
+walg_file_prefix: ""
+walg_restore_only: false
+walg_force: false
+walg_aws_access_key_id: ""
+walg_aws_secret_access_key: ""
+walg_aws_endpoint: ""
+walg_aws_region: ""
+walg_aws_s3_force_path_style: ""
+walg_compression_method: "brotli"
+# Максимальное число инкрементальных (дельта) бэкапов подряд от одного полного бэкапа.
+# При значении 6: 1-й запуск делает full, следующие 6 — delta, 8-й снова делает full (цикл 7 дней при ежедневном cron).
+# Для схемы «1 full в месяц + ежедневные инкременты» достаточно выставить 29-30.
+# Значение 0 полностью отключает дельты (каждый backup-push будет делать полный бэкап).
+walg_delta_max_steps: 6
+walg_archive_timeout: 3600
+walg_restore_name: "LATEST"
+walg_recovery_target_action: "promote"
+walg_recovery_target_time: ""
+walg_recovery_target_timeline: "latest"
+walg_apprise_target: ""
+walg_backup_cron_enabled: true
+walg_backup_cron_schedule: "0 2 * * *"
+walg_delete_cron_enabled: true
+walg_delete_cron_schedule: "0 1 * * *"
+# Срок хранения в днях для `wal-g delete before FIND_FULL`.
+# Утилита удаляет бэкапы старше N дней, но автоматически сохраняет более старый full-бэкап,
+# если от него зависят дельта-бэкапы моложе N дней.
+walg_retention_days: 7
+walg_backup_log_dir: "/var/log/postgresql"

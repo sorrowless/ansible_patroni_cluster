@@ -1,11 +1,38 @@
 ---
+- name: Initialize patroni cluster list
+  set_fact:
+    patroni_cluster_list: []
+  tags: always
+
 - name: Build patroni cluster list with defaults
   set_fact:
-    patroni_cluster_list: "{{ patroni_cluster_list | default([]) + [ patroni_cluster_defaults | combine(item) ] }}"
+    patroni_cluster_list: "{{ patroni_cluster_list + [ patroni_cluster_defaults | combine(item, recursive=True) ] }}"
   loop: "{{ patroni_clusters }}"
   loop_control:
     label: "{{ item.service_name | default('patroni') }}"
   tags: always
+
+- name: Run wal-g precheck
+  include_tasks:
+    file: "precheck_walg.yml"
+    apply:
+      tags:
+        - patroni
+        - walg
+        - precheck
+  tags:
+    - patroni
+    - walg
+    - precheck
+
+- name: Ensure docker network exists
+  community.docker.docker_network:
+    name: "{{ cluster_docker_network_name }}"
+    state: present
+  when: cluster_manage_docker_network | bool
+  tags:
+    - consul
+    - patroni
 
 - name: Include docker-related consul task
   include_tasks:
@@ -15,11 +42,13 @@
   tags: consul
 
 - name: Add the user postgres
+  become: yes
   ansible.builtin.user:
     name: postgres
     comment: user for postgres
     uid: "{{ postgres_user_uid }}"
   when: patroni_manage_os_user | default(true) | bool
+  tags: patroni
 
 - name: Ensure database dir
   become: yes
@@ -33,6 +62,7 @@
   loop: "{{ patroni_cluster_list }}"
   loop_control:
     label: "{{ item.database_dir }}"
+  tags: patroni
 
 - name: Ensure config dir
   become: yes
@@ -46,8 +76,21 @@
   loop: "{{ patroni_cluster_list }}"
   loop_control:
     label: "{{ item.config_dir }}"
+  tags: patroni
+
+- name: Reset DB and Consul state for forced wal-g restore
+  include_tasks:
+    file: "reset_walg.yml"
+    apply:
+      tags:
+        - patroni
+        - walg
+  tags:
+    - patroni
+    - walg
 
 - name: Ensure config file
+  become: yes
   template:
     src: "patroni.j2"
     dest: "{{ item.config_dir }}/patroni.yml"
@@ -56,6 +99,7 @@
   loop: "{{ patroni_cluster_list }}"
   loop_control:
     label: "{{ item.config_dir }}/patroni.yml"
+  tags: patroni
 
 - name: Include docker-related patroni tasks
   include_tasks:
@@ -63,3 +107,14 @@
     apply:
       tags: patroni
   tags: patroni
+
+- name: Include wal-g configuration tasks
+  include_tasks:
+    file: "configure_walg.yml"
+    apply:
+      tags:
+        - patroni
+        - walg
+  tags:
+    - patroni
+    - walg

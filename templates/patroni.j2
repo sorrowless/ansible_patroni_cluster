@@ -1,3 +1,22 @@
+{# Получаем план из precheck-матрицы и проверяем, нужно ли восстановление через wal-g #}
+{% set _walg_plan = walg_cluster_plans[item.service_name] | default('disabled') %}
+{% set _walg_restore_bootstrap = _walg_plan in ['restore_only', 'restore_and_archive'] %}
+{# Проверяем, включён ли wal-g (задан S3 или локальный путь) и не запрещена ли запись флагом restore_only #}
+{% set _walg_enabled = (item.walg.s3_prefix | length > 0) or (item.walg.file_prefix | length > 0) %}
+{% set _walg_archive_enabled = _walg_enabled and not (item.walg.restore_only | bool) %}
+{# Парсим многострочную строку dsc_config в словарь, чтобы безопасно дописать параметры архивации к уже заданным #}
+{% set _dcs_dict = (item.dsc_config | from_yaml) if (item.dsc_config is string) else item.dsc_config %}
+{# При archive_mode=on PostgreSQL архивирует WAL только на мастере; при restore_only архивацию отключаем #}
+{% set _archive_params = {
+  'archive_mode': 'on',
+  'archive_timeout': item.walg.archive_timeout | int,
+  'archive_command': 'wal-g wal-push %p'
+} if _walg_archive_enabled else {
+  'archive_mode': 'off'
+} %}
+{# Объединяем пользовательские параметры PostgreSQL с параметрами архивации и вкладываем обратно в dcs #}
+{% set _merged_params = (_dcs_dict.dcs.postgresql.parameters | default({})) | combine(_archive_params) %}
+{% set _merged_dcs = _dcs_dict | combine({'dcs': {'postgresql': {'parameters': _merged_params}}}, recursive=True) %}
 scope: {{ item.cluster_name }}
 
 restapi:
@@ -9,29 +28,41 @@ consul:
     port: 8500
     protocol: http
 
+{# Секция bootstrap.dcs применяется Patroni только один раз — при первичной инициализации кластера (пока в Consul нет ключа /service/<cluster_name>). #}
+{# В дальнейшем приоритет всегда имеет динамическая конфигурация в Consul DCS: при рестартах нод patroni.yml её не перетирает. #}
 bootstrap:
-    {{ item.dsc_config|indent(4) }}
+    {{ _merged_dcs | to_nice_yaml(indent=4) | trim | indent(4) }}
 
+{% if _walg_restore_bootstrap %}
+{# При восстановлении из бакета используем кастомный метод bootstrap вместо initdb #}
+{# no_params: true запрещает Patroni передавать лишние флаги --scope/--data_dir в команду wal-g #}
+    method: walg
+    walg:
+        command: sh -c "wal-g backup-fetch {{ postgres_data_dir }} {{ item.walg.restore_name }} && chmod 0700 {{ postgres_data_dir }}"
+        no_params: true
+        keep_existing_recovery_conf: false
+        recovery_conf:
+            restore_command: wal-g wal-fetch %f %p
+            recovery_target_action: {{ item.walg.recovery_target_action }}
+            recovery_target_timeline: {{ item.walg.recovery_target_timeline }}
+{% if item.walg.recovery_target_time | length > 0 %}
+            recovery_target_time: "{{ item.walg.recovery_target_time | replace("'", '') }}"
+{% endif %}
+{% else %}
     initdb:
     - encoding: UTF8
     - data-checksums
-
-
-    users:
-        admin:
-            password: {{ patroni_admin_password }}
-            options:
-                - createrole
-                - createdb
-
-
+{% endif %}
 
 postgresql:
     listen: {{ postgres_listen_address }}:{{ postgres_listen_port }}
     connect_address: {{ item.host_ip }}:{{ item.postgres_connect_port }}
     config_dir: {{ postgres_config_dir }}
     data_dir: {{ postgres_data_dir }}
-    pg_hba: {{ item.pg_hba }}
+    pg_hba:
+{% for hba_rule in item.pg_hba %}
+    - {{ hba_rule }}
+{% endfor %}
     authentication:
         replication:
             username: {{ item.replication_username }}
